@@ -73,15 +73,31 @@ public class PlayerCore : ICore
     private float bobTimer;
     private float bobOffsetY;
     private float bobOffsetX;
+    private float smoothBobOffsetY;
+    private float smoothBobOffsetX;
+    private float bobVelocityY;
+    private float bobVelocityX;
     private float defaultCamLocalY;
     private float currentTilt;
     private float tiltVelocity;
     private float landingOffset;
 
-    // Footstep shake — impulse-based, random direction per step
+    // Footstep shake — impulse-based
+    private float shakeTargetX;
+    private float shakeTargetY;
     private float shakeOffsetX;
     private float shakeOffsetY;
-    private float shakeIntensity;
+    private float shakeVelocityX;
+    private float shakeVelocityY;
+
+    #endregion
+
+    #region Private Fields — Camera Position Smoothing
+
+    private float smoothCamY;
+    private float smoothCamX;
+    private float camYVelocity;
+    private float camXVelocity;
 
     #endregion
 
@@ -124,6 +140,8 @@ public class PlayerCore : ICore
         targetHeight = config.StandHeight;
         controller.height = config.StandHeight;
         defaultCamLocalY = cameraTransform.localPosition.y;
+        smoothCamY = defaultCamLocalY;
+        smoothCamX = 0f;
 
         InputManager.Instance.LockCursor();
 
@@ -352,15 +370,15 @@ public class PlayerCore : ICore
         {
             footstepTimer = interval;
 
-            // Trigger camera shake impulse
-            shakeIntensity = isSprinting ? config.SprintShakeIntensity
-                           : isCrouching ? config.CrouchShakeIntensity
-                           : config.WalkShakeIntensity;
+            // Set shake target — SmoothDamp in UpdateFootstepShake will handle smooth transition
+            float intensity = isSprinting ? config.SprintShakeIntensity
+                            : isCrouching ? config.CrouchShakeIntensity
+                            : config.WalkShakeIntensity;
 
-            // Random direction per step for organic feel
-            float angle = Random.Range(0f, Mathf.PI * 2f);
-            shakeOffsetX = Mathf.Cos(angle) * shakeIntensity;
-            shakeOffsetY = Mathf.Sin(angle) * shakeIntensity;
+            // Alternate direction based on bobTimer for consistent left-right pattern
+            float sign = Mathf.Sin(bobTimer) >= 0f ? 1f : -1f;
+            shakeTargetX = sign * intensity;
+            shakeTargetY = -intensity; // Slight downward on each step
 
             EventBus.Publish(new PlayerFootstepEvent
             {
@@ -397,26 +415,31 @@ public class PlayerCore : ICore
     {
         bool hasInput = InputManager.Instance.MoveInput.sqrMagnitude > 0.01f;
 
-        float speed = 0f;
+        float bobSpeed = 0f;
         if (hasInput && IsGrounded)
         {
-            speed = isCrouching ? config.CrouchBobMultiplier
-                  : isSprinting ? config.SprintBobMultiplier
-                  : 1f;
+            bobSpeed = isCrouching ? config.CrouchBobMultiplier
+                     : isSprinting ? config.SprintBobMultiplier
+                     : 1f;
         }
 
-        if (speed > 0.01f)
+        if (bobSpeed > 0.01f)
         {
-            bobTimer += deltaTime * config.HeadBobFrequency * speed;
+            bobTimer += deltaTime * config.HeadBobFrequency * bobSpeed;
             bobOffsetY = Mathf.Sin(bobTimer) * config.HeadBobAmplitude;
             bobOffsetX = Mathf.Cos(bobTimer * 0.5f) * config.HeadBobAmplitude * 0.5f;
         }
         else
         {
-            bobTimer = 0f;
+            // Don't reset bobTimer — let it hold so resuming doesn't jump phase
             bobOffsetY = Mathf.Lerp(bobOffsetY, 0f, deltaTime * 8f);
             bobOffsetX = Mathf.Lerp(bobOffsetX, 0f, deltaTime * 8f);
         }
+
+        // Smooth the bob offsets to prevent any sudden jumps
+        const float bobSmoothTime = 0.08f;
+        smoothBobOffsetY = Mathf.SmoothDamp(smoothBobOffsetY, bobOffsetY, ref bobVelocityY, bobSmoothTime);
+        smoothBobOffsetX = Mathf.SmoothDamp(smoothBobOffsetX, bobOffsetX, ref bobVelocityX, bobSmoothTime);
     }
 
     private void UpdateStrafeTilt()
@@ -438,10 +461,15 @@ public class PlayerCore : ICore
 
     private void UpdateFootstepShake()
     {
-        // Decay shake offset back to zero
+        // Decay shake target back to zero
         float decay = deltaTime * config.ShakeDecaySpeed;
-        shakeOffsetX = Mathf.Lerp(shakeOffsetX, 0f, decay);
-        shakeOffsetY = Mathf.Lerp(shakeOffsetY, 0f, decay);
+        shakeTargetX = Mathf.Lerp(shakeTargetX, 0f, decay);
+        shakeTargetY = Mathf.Lerp(shakeTargetY, 0f, decay);
+
+        // SmoothDamp actual offset toward target — eliminates sudden jumps
+        const float shakeSmoothTime = 0.06f;
+        shakeOffsetX = Mathf.SmoothDamp(shakeOffsetX, shakeTargetX, ref shakeVelocityX, shakeSmoothTime);
+        shakeOffsetY = Mathf.SmoothDamp(shakeOffsetY, shakeTargetY, ref shakeVelocityY, shakeSmoothTime);
     }
 
     #endregion
@@ -454,13 +482,23 @@ public class PlayerCore : ICore
         playerTransform.rotation = Quaternion.Euler(0f, yRotation, 0f);
 
         // Pitch + tilt + shake rotation on camera
-        cameraTransform.localRotation = Quaternion.Euler(xRotation + shakeOffsetY * 10f, shakeOffsetX * 10f, currentTilt);
+        cameraTransform.localRotation = Quaternion.Euler(
+            xRotation + shakeOffsetY * 10f,
+            shakeOffsetX * 10f,
+            currentTilt);
 
-        // Head bob + landing impact + shake position offset
-        float finalY = defaultCamLocalY + bobOffsetY + landingOffset + shakeOffsetY;
+        // Compute target camera local position from all offsets
+        float targetY = defaultCamLocalY + smoothBobOffsetY + landingOffset + shakeOffsetY;
+        float targetX = smoothBobOffsetX + shakeOffsetX;
+
+        // SmoothDamp final position to eliminate any remaining micro-jitter
+        const float camPosSmoothTime = 0.04f;
+        smoothCamY = Mathf.SmoothDamp(smoothCamY, targetY, ref camYVelocity, camPosSmoothTime);
+        smoothCamX = Mathf.SmoothDamp(smoothCamX, targetX, ref camXVelocity, camPosSmoothTime);
+
         Vector3 localPos = cameraTransform.localPosition;
-        localPos.y = finalY;
-        localPos.x = bobOffsetX + shakeOffsetX;
+        localPos.y = smoothCamY;
+        localPos.x = smoothCamX;
         cameraTransform.localPosition = localPos;
     }
 
